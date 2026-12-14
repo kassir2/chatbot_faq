@@ -1,0 +1,6 @@
+.env
+.streamlit/secrets.toml
+conversation.json
+__pycache__/
+venv/
+.venv/
