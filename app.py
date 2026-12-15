@@ -2,316 +2,291 @@ import os
 import json
 
 import streamlit as st
-from groq import Groq
 from dotenv import load_dotenv
+from groq import Groq
 from pypdf import PdfReader
+from supabase import create_client
 
-
-# ==========================================
-# 1. CONFIGURATION
-# ==========================================
-
-st.set_page_config(
-    page_title="Mon Chatbot IA",
-    page_icon="🤖",
-    layout="centered"
-)
-
+st.set_page_config(page_title="Mon Chatbot IA", page_icon="", layout="wide")
 load_dotenv()
-
 MODEL = "openai/gpt-oss-20b"
 MAX_TOKENS = 4096
 
 
-# ==========================================
-# 2. CONNEXION A GROQ
-# ==========================================
-
-api_key = os.getenv("GROQ_API_KEY")
-
-if not api_key:
+def get_config(name):
+    value = os.getenv(name)
+    if value:
+        return value
     try:
-        api_key = st.secrets.get("GROQ_API_KEY")
+        return st.secrets.get(name)
     except (FileNotFoundError, KeyError):
-        pass
+        return None
 
-if not api_key:
-    st.error("Clé API Groq introuvable.")
+
+config = {name: get_config(name) for name in ("GROQ_API_KEY", "SUPABASE_URL", "SUPABASE_KEY")}
+if not all(config.values()):
+    st.error("Configuration manquante : GROQ_API_KEY, SUPABASE_URL ou SUPABASE_KEY.")
     st.stop()
 
-client = Groq(api_key=api_key)
+# Client Supabase propre a chaque session utilisateur : ne pas mettre en cache global.
+if "supabase" not in st.session_state:
+    st.session_state.supabase = create_client(config["SUPABASE_URL"], config["SUPABASE_KEY"])
+supabase = st.session_state.supabase
+groq_client = Groq(api_key=config["GROQ_API_KEY"])
+
+for name, initial in {
+    "user": None,
+    "messages": [],
+    "conversation_id": None,
+    "response_incomplete": False,
+}.items():
+    if name not in st.session_state:
+        st.session_state[name] = initial
 
 
-# ==========================================
-# 3. INITIALISATION DE LA SESSION
-# ==========================================
+def safe_auth_error(exc):
+    error_type = type(exc).__name__
+    error_code = getattr(exc, "code", None)
+    status_code = getattr(exc, "status", None)
 
-if "messages" not in st.session_state:
+    st.error(f"Type d'erreur : {error_type}")
+
+    st.write("Code Supabase :", error_code or "Non fourni")
+    st.write("Statut HTTP :", status_code or "Non fourni")
+
+    if status_code == 400:
+        st.warning(
+            "Supabase a rejeté la demande. "
+            "Vérifiez les identifiants et la confirmation du compte."
+        )
+
+    elif status_code == 401:
+        st.warning(
+            "Authentification refusée. "
+            "Vérifiez la configuration Supabase."
+        )
+
+    return "Diagnostic terminé."
+
+
+def new_chat():
     st.session_state.messages = []
-
-if "response_incomplete" not in st.session_state:
+    st.session_state.conversation_id = None
     st.session_state.response_incomplete = False
 
 
-# ==========================================
-# 4. FONCTION DE GENERATION
-# ==========================================
+def sign_out():
+    try:
+        supabase.auth.sign_out()
+    finally:
+        st.session_state.user = None
+        new_chat()
 
-def generer_reponse(messages):
 
-    response = client.chat.completions.create(
+# Une reconnexion est requise apres fermeture de la session Streamlit.
+if st.session_state.user is not None:
+    try:
+        current = supabase.auth.get_user().user
+        if current is None or current.id != st.session_state.user.id:
+            sign_out()
+        else:
+            st.session_state.user = current
+    except Exception:
+        st.session_state.user = None
+        new_chat()
+
+if st.session_state.user is None:
+    st.title(" Mon Chatbot IA")
+    st.write("Connectez-vous pour sauvegarder et retrouver vos conversations.")
+    login_tab, signup_tab = st.tabs([" Connexion", " Inscription"])
+
+    with login_tab:
+        with st.form("login"):
+            email = st.text_input("Adresse e-mail")
+            password = st.text_input("Mot de passe", type="password")
+            login = st.form_submit_button("Se connecter")
+        if login:
+            try:
+                result = supabase.auth.sign_in_with_password({
+                    "email": email.strip(), "password": password
+                })
+                if result.user is None or result.session is None:
+                    st.error("La connexion n'a pas pu etre validee.")
+                else:
+                    st.session_state.user = result.user
+                    new_chat()
+                    st.rerun()
+            except Exception as exc:
+                st.error(safe_auth_error(exc))
+
+    with signup_tab:
+        with st.form("signup"):
+            new_email = st.text_input("Adresse e-mail", key="signup_email")
+            new_password = st.text_input("Mot de passe", type="password", key="signup_password")
+            signup = st.form_submit_button("Creer mon compte")
+        if signup:
+            if len(new_password) < 8:
+                st.warning("Choisissez au moins 8 caracteres.")
+            else:
+                try:
+                    supabase.auth.sign_up({"email": new_email.strip(), "password": new_password})
+                    st.success("Inscription demandee. Confirmez votre e-mail si necessaire.")
+                except Exception as exc:
+                    st.error(safe_auth_error(exc))
+
+    st.caption("La reinitialisation du mot de passe par e-mail necessite une page de recuperation dediee.")
+    st.stop()
+
+
+def list_conversations():
+    return (supabase.table("conversations")
+            .select("id,title,created_at")
+            .eq("user_id", st.session_state.user.id)
+            .order("created_at", desc=True)
+            .execute().data or [])
+
+
+def open_conversation(conversation_id):
+    owned = (supabase.table("conversations").select("id")
+             .eq("id", conversation_id)
+             .eq("user_id", st.session_state.user.id)
+             .execute().data)
+    if not owned:
+        raise ValueError("Conversation introuvable ou non autorisee.")
+    rows = (supabase.table("messages").select("id,role,content,created_at")
+            .eq("conversation_id", conversation_id)
+            .order("created_at").order("id")
+            .execute().data or [])
+    st.session_state.messages = [
+        {"role": row["role"], "content": row["content"]} for row in rows
+    ]
+    st.session_state.conversation_id = conversation_id
+    st.session_state.response_incomplete = False
+
+
+def save_message(role, content):
+    supabase.table("messages").insert({
+        "conversation_id": st.session_state.conversation_id,
+        "role": role,
+        "content": content
+    }).execute()
+
+
+with st.sidebar:
+    st.header(" Mes conversations")
+    st.caption(f"Connecte : {st.session_state.user.email}")
+    if st.button(" Nouvelle conversation", use_container_width=True):
+        new_chat()
+        st.rerun()
+    try:
+        for conv in list_conversations():
+            if st.button("💬 " + conv["title"], key="conv_" + conv["id"], use_container_width=True):
+                open_conversation(conv["id"])
+                st.rerun()
+    except Exception as exc:
+        st.error(f"Chargement impossible ({type(exc).__name__}).")
+    st.divider()
+    if st.button(" Deconnexion", use_container_width=True):
+        sign_out()
+        st.rerun()
+
+st.title(" Mon Chatbot IA")
+st.write("Posez une question ou importez un PDF pour l'analyser.")
+uploaded_file = st.file_uploader(" Importer un PDF", type=["pdf"])
+pdf_text = ""
+if uploaded_file is not None:
+    try:
+        reader = PdfReader(uploaded_file)
+        pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        if pdf_text.strip():
+            st.success("PDF charge avec succes.")
+            with st.expander("Afficher le contenu du PDF"):
+                st.write(pdf_text[:5000])
+        else:
+            st.warning("Ce PDF ne contient pas de texte extractible.")
+    except Exception as exc:
+        st.error(f"Lecture PDF impossible ({type(exc).__name__}).")
+
+
+def build_messages(extra=None):
+    if pdf_text.strip():
+        instruction = (
+            "Tu analyses un PDF. Reponds uniquement a partir du texte suivant. "
+            "Si la reponse n'y figure pas, dis-le.\n\n" + pdf_text[:10000]
+        )
+    else:
+        instruction = (
+            "Tu es un assistant pedagogique. Reponds en francais de facon "
+            "claire, structuree et sans repetitions."
+        )
+    messages = [{"role": "system", "content": instruction}] + list(st.session_state.messages)
+    if extra:
+        messages.append(extra)
+    return messages
+
+
+def generate(extra=None):
+    response = groq_client.chat.completions.create(
         model=MODEL,
-        messages=messages,
+        messages=build_messages(extra),
         temperature=0.7,
         max_completion_tokens=MAX_TOKENS
     )
-
-    answer = response.choices[0].message.content
-
-    if not answer:
-        answer = "Aucune réponse générée."
-
-    incomplete = (
-        response.choices[0].finish_reason == "length"
-    )
-
-    return answer, incomplete
+    choice = response.choices[0]
+    return choice.message.content or "Aucune reponse generee.", choice.finish_reason == "length"
 
 
-# ==========================================
-# 5. INTERFACE
-# ==========================================
-
-st.title("🤖 Mon Chatbot IA")
-
-st.write(
-    "Bienvenue ! Posez vos questions à mon assistant IA "
-    "ou importez un document PDF pour l'analyser."
+st.download_button(
+    " Telecharger la conversation",
+    data=json.dumps(st.session_state.messages, ensure_ascii=False, indent=4),
+    file_name="conversation.json",
+    mime="application/json"
 )
-
-
-# ==========================================
-# 6. IMPORTATION PDF
-# ==========================================
-
-st.header("📄 Importer un PDF")
-
-uploaded_file = st.file_uploader(
-    "Choisissez un fichier PDF",
-    type=["pdf"]
-)
-
-pdf_text = ""
-
-if uploaded_file is not None:
-
-    try:
-        reader = PdfReader(uploaded_file)
-
-        for page in reader.pages:
-            text = page.extract_text()
-
-            if text:
-                pdf_text += text + "\n"
-
-        if pdf_text.strip():
-
-            st.success("✅ PDF chargé avec succès")
-
-            with st.expander("Afficher le contenu du PDF"):
-                st.write(pdf_text[:5000])
-
-        else:
-            st.warning(
-                "Le PDF ne contient pas de texte extractible."
-            )
-
-    except Exception as e:
-        st.error(f"Erreur de lecture du PDF : {e}")
-
-
-# ==========================================
-# 7. CONSTRUCTION DES MESSAGES
-# ==========================================
-
-def construire_messages():
-
-    historique = st.session_state.messages.copy()
-
-    if pdf_text.strip():
-
-        system_message = {
-            "role": "system",
-            "content": (
-                "Tu es un assistant spécialisé dans "
-                "l'analyse de documents PDF.\n\n"
-                "Réponds uniquement à partir du document "
-                "suivant :\n\n"
-                f"{pdf_text[:10000]}\n\n"
-                "Si l'information n'existe pas dans "
-                "le document, réponds : "
-                "'Cette information ne figure pas "
-                "dans le document.'"
-            )
-        }
-
-    else:
-
-        system_message = {
-            "role": "system",
-            "content": (
-                "Tu es un assistant IA pédagogique, "
-                "clair et précis. "
-                "Réponds en français sauf demande contraire. "
-                "Structure tes explications avec des titres "
-                "et des exemples lorsque cela est utile. "
-                "Privilégie des réponses complètes, "
-                "mais évite les répétitions."
-            )
-        }
-
-    return [system_message] + historique
-
-
-# ==========================================
-# 8. BOUTONS
-# ==========================================
-
-col1, col2 = st.columns(2)
-
-with col1:
-
-    if st.button("🗑️ Nouvelle conversation"):
-
-        st.session_state.messages = []
-        st.session_state.response_incomplete = False
-
-        st.rerun()
-
-
-with col2:
-
-    st.download_button(
-        label="📥 Télécharger la conversation",
-        data=json.dumps(
-            st.session_state.messages,
-            ensure_ascii=False,
-            indent=4
-        ),
-        file_name="conversation.json",
-        mime="application/json"
-    )
-
-
-# ==========================================
-# 9. AFFICHAGE DE L'HISTORIQUE
-# ==========================================
 
 for message in st.session_state.messages:
-
     with st.chat_message(message["role"]):
         st.write(message["content"])
 
-
-# ==========================================
-# 10. CONTINUER UNE REPONSE INTERROMPUE
-# ==========================================
-
 if st.session_state.response_incomplete:
-
-    st.warning(
-        "⚠️ La réponse a atteint la limite "
-        "de génération."
-    )
-
-    if st.button("▶️ Continuer la réponse"):
-
+    st.warning("La reponse a atteint la limite de generation.")
+    if st.button(" Continuer la reponse"):
         try:
-
-            with st.spinner("🤔 Suite de la réponse..."):
-
-                messages = construire_messages()
-
-                messages.append({
+            with st.spinner("Generation de la suite..."):
+                answer, incomplete = generate({
                     "role": "user",
-                    "content": (
-                        "Continue exactement là où "
-                        "tu t'es arrêté, sans répéter "
-                        "les explications précédentes."
-                    )
+                    "content": "Continue exactement ou tu t'es arrete, sans repetition."
                 })
-
-                suite, incomplete = generer_reponse(messages)
-
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": suite
-                })
-
+                save_message("assistant", answer)
+                st.session_state.messages.append({"role": "assistant", "content": answer})
                 st.session_state.response_incomplete = incomplete
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Suite impossible ({type(exc).__name__}).")
 
-            st.rerun()
-
-        except Exception as e:
-            st.error(
-                f"Erreur lors de la continuation : {e}"
-            )
-
-
-# ==========================================
-# 11. CHATBOT PRINCIPAL
-# ==========================================
-
-user_input = st.chat_input("Posez votre question")
-
-if user_input:
-
-    st.session_state.messages.append({
-        "role": "user",
-        "content": user_input
-    })
-
-    st.session_state.response_incomplete = False
-
-    with st.chat_message("user"):
-        st.write(user_input)
-
+question = st.chat_input("Posez votre question")
+if question:
     try:
+        if st.session_state.conversation_id is None:
+            result = supabase.table("conversations").insert({
+                "user_id": st.session_state.user.id,
+                "title": question[:100]
+            }).execute()
+            if not result.data:
+                raise RuntimeError("Creation de conversation impossible")
+            st.session_state.conversation_id = result.data[0]["id"]
 
-        with st.spinner("🤔 L'IA réfléchit..."):
-
-            messages = construire_messages()
-
-            answer, incomplete = generer_reponse(messages)
-
-        st.session_state.messages.append({
-            "role": "assistant",
-            "content": answer
-        })
-
+        save_message("user", question)
+        st.session_state.messages.append({"role": "user", "content": question})
+        st.session_state.response_incomplete = False
+        with st.spinner(" L'IA reflechit..."):
+            answer, incomplete = generate()
+        save_message("assistant", answer)
+        st.session_state.messages.append({"role": "assistant", "content": answer})
         st.session_state.response_incomplete = incomplete
-
-        with st.chat_message("assistant"):
-            st.write(answer)
-
-        if incomplete:
-            st.rerun()
-
-    except Exception as e:
-
-        st.error(
-            f"❌ Erreur lors de la communication "
-            f"avec Groq : {e}"
-        )
-
-
-# ==========================================
-# 12. PIED DE PAGE
-# ==========================================
+        st.rerun()
+    except Exception as exc:
+        st.error(f"Erreur de generation ou sauvegarde ({type(exc).__name__}).")
+        st.info("Verifiez les politiques RLS de Supabase et la disponibilite de Groq.")
 
 st.divider()
-
-st.caption(
-    "🤖 Chatbot IA développé avec "
-    "Python, Streamlit et Groq."
-)
+st.caption("Chatbot IA avec Streamlit, Groq et Supabase PostgreSQL. Les PDF ne sont pas sauvegardes.")
