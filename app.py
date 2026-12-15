@@ -1,14 +1,14 @@
-import streamlit as st
-import json
 import os
+import json
 
+import streamlit as st
 from groq import Groq
 from dotenv import load_dotenv
 from pypdf import PdfReader
 
 
 # ==========================================
-# CONFIGURATION
+# 1. CONFIGURATION
 # ==========================================
 
 st.set_page_config(
@@ -19,14 +19,16 @@ st.set_page_config(
 
 load_dotenv()
 
+MODEL = "openai/gpt-oss-20b"
+MAX_TOKENS = 4096
+
 
 # ==========================================
-# CONNEXION A GROQ
+# 2. CONNEXION A GROQ
 # ==========================================
 
 api_key = os.getenv("GROQ_API_KEY")
 
-# Utiliser les secrets Streamlit si disponibles
 if not api_key:
     try:
         api_key = st.secrets.get("GROQ_API_KEY")
@@ -34,25 +36,50 @@ if not api_key:
         pass
 
 if not api_key:
-    st.error("❌ Clé API Groq introuvable.")
-    st.info("Configure GROQ_API_KEY dans ton fichier .env.")
+    st.error("Clé API Groq introuvable.")
     st.stop()
 
 client = Groq(api_key=api_key)
 
-MODEL = "openai/gpt-oss-20b"
-
 
 # ==========================================
-# HISTORIQUE DES CONVERSATIONS
+# 3. INITIALISATION DE LA SESSION
 # ==========================================
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+if "response_incomplete" not in st.session_state:
+    st.session_state.response_incomplete = False
+
 
 # ==========================================
-# INTERFACE PRINCIPALE
+# 4. FONCTION DE GENERATION
+# ==========================================
+
+def generer_reponse(messages):
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        temperature=0.7,
+        max_completion_tokens=MAX_TOKENS
+    )
+
+    answer = response.choices[0].message.content
+
+    if not answer:
+        answer = "Aucune réponse générée."
+
+    incomplete = (
+        response.choices[0].finish_reason == "length"
+    )
+
+    return answer, incomplete
+
+
+# ==========================================
+# 5. INTERFACE
 # ==========================================
 
 st.title("🤖 Mon Chatbot IA")
@@ -64,7 +91,7 @@ st.write(
 
 
 # ==========================================
-# IMPORTATION PDF
+# 6. IMPORTATION PDF
 # ==========================================
 
 st.header("📄 Importer un PDF")
@@ -100,11 +127,54 @@ if uploaded_file is not None:
             )
 
     except Exception as e:
-        st.error(f"Erreur lors de la lecture du PDF : {e}")
+        st.error(f"Erreur de lecture du PDF : {e}")
 
 
 # ==========================================
-# BOUTONS
+# 7. CONSTRUCTION DES MESSAGES
+# ==========================================
+
+def construire_messages():
+
+    historique = st.session_state.messages.copy()
+
+    if pdf_text.strip():
+
+        system_message = {
+            "role": "system",
+            "content": (
+                "Tu es un assistant spécialisé dans "
+                "l'analyse de documents PDF.\n\n"
+                "Réponds uniquement à partir du document "
+                "suivant :\n\n"
+                f"{pdf_text[:10000]}\n\n"
+                "Si l'information n'existe pas dans "
+                "le document, réponds : "
+                "'Cette information ne figure pas "
+                "dans le document.'"
+            )
+        }
+
+    else:
+
+        system_message = {
+            "role": "system",
+            "content": (
+                "Tu es un assistant IA pédagogique, "
+                "clair et précis. "
+                "Réponds en français sauf demande contraire. "
+                "Structure tes explications avec des titres "
+                "et des exemples lorsque cela est utile. "
+                "Privilégie des réponses complètes, "
+                "mais évite les répétitions."
+            )
+        }
+
+    return [system_message] + historique
+
+
+# ==========================================
+# 8. BOUTONS
 # ==========================================
 
 col1, col2 = st.columns(2)
@@ -114,6 +184,7 @@ with col1:
     if st.button("🗑️ Nouvelle conversation"):
 
         st.session_state.messages = []
+        st.session_state.response_incomplete = False
 
         st.rerun()
 
@@ -133,7 +204,7 @@ with col2:
 
 
 # ==========================================
-# AFFICHAGE DE L'HISTORIQUE
+# 9. AFFICHAGE DE L'HISTORIQUE
 # ==========================================
 
 for message in st.session_state.messages:
@@ -143,93 +214,88 @@ for message in st.session_state.messages:
 
 
 # ==========================================
-# CHATBOT
+# 10. CONTINUER UNE REPONSE INTERROMPUE
+# ==========================================
+
+if st.session_state.response_incomplete:
+
+    st.warning(
+        "⚠️ La réponse a atteint la limite "
+        "de génération."
+    )
+
+    if st.button("▶️ Continuer la réponse"):
+
+        try:
+
+            with st.spinner("🤔 Suite de la réponse..."):
+
+                messages = construire_messages()
+
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Continue exactement là où "
+                        "tu t'es arrêté, sans répéter "
+                        "les explications précédentes."
+                    )
+                })
+
+                suite, incomplete = generer_reponse(messages)
+
+                st.session_state.messages.append({
+                    "role": "assistant",
+                    "content": suite
+                })
+
+                st.session_state.response_incomplete = incomplete
+
+            st.rerun()
+
+        except Exception as e:
+            st.error(
+                f"Erreur lors de la continuation : {e}"
+            )
+
+
+# ==========================================
+# 11. CHATBOT PRINCIPAL
 # ==========================================
 
 user_input = st.chat_input("Posez votre question")
 
 if user_input:
 
-    # Enregistrer la question
-    st.session_state.messages.append(
-        {
-            "role": "user",
-            "content": user_input
-        }
-    )
+    st.session_state.messages.append({
+        "role": "user",
+        "content": user_input
+    })
 
-    # Afficher la question
+    st.session_state.response_incomplete = False
+
     with st.chat_message("user"):
         st.write(user_input)
 
     try:
 
-        with st.spinner("🤔 Llama réfléchit..."):
+        with st.spinner("🤔 L'IA réfléchit..."):
 
-            # ==================================
-            # CONSTRUCTION DU CONTEXTE
-            # ==================================
+            messages = construire_messages()
 
-            if pdf_text.strip():
+            answer, incomplete = generer_reponse(messages)
 
-                system_message = {
-                    "role": "system",
-                    "content": f"""
-Tu es un assistant spécialisé dans
-l'analyse de documents PDF.
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": answer
+        })
 
-Réponds uniquement à partir du document
-suivant :
+        st.session_state.response_incomplete = incomplete
 
-{pdf_text[:10000]}
-
-Si l'information demandée n'existe pas
-dans le document, réponds :
-
-"Cette information ne figure pas
-dans le document."
-"""
-                }
-
-                messages = (
-                    [system_message]
-                    + st.session_state.messages
-                )
-
-            else:
-
-                messages = st.session_state.messages
-
-            # ==================================
-            # APPEL API GROQ
-            # ==================================
-
-            response = client.chat.completions.create(
-                model=MODEL,
-                messages=messages,
-                temperature=0.7,
-                max_completion_tokens=1024
-            )
-
-            answer = response.choices[0].message.content
-
-            if not answer:
-                answer = "Aucune réponse générée."
-
-        # ==================================
-        # ENREGISTREMENT DE LA REPONSE
-        # ==================================
-
-        st.session_state.messages.append(
-            {
-                "role": "assistant",
-                "content": answer
-            }
-        )
-
-        # Afficher la réponse
         with st.chat_message("assistant"):
             st.write(answer)
+
+        if incomplete:
+            st.rerun()
 
     except Exception as e:
 
@@ -240,7 +306,7 @@ dans le document."
 
 
 # ==========================================
-# PIED DE PAGE
+# 12. PIED DE PAGE
 # ==========================================
 
 st.divider()
